@@ -30,7 +30,9 @@ jobs:
       - name: Build the candidate and the shared test disk
         shell: bash -ileo pipefail {0}
         run: |
-          git rev-parse HEAD HEAD^
+          git fetch --no-tags https://github.com/DragonOS-Community/DragonOS.git 4850cbfca65fee169ee55b2e0031bcce498a49c2
+          git switch --detach FETCH_HEAD
+          git rev-parse HEAD HEAD^1 HEAD^2
           uname -r
           lscpu | grep -E '^(Vendor ID|Model name|Hypervisor vendor|Virtualization type):'
           qemu-system-x86_64 --version
@@ -44,7 +46,7 @@ jobs:
       - name: Build the control on the candidate base
         shell: bash -ileo pipefail {0}
         run: |
-          baseline=14ca33214e602ffbe60c19b7e8b72bdb9de4bf02
+          baseline=$(git rev-parse HEAD^1)
           git merge-base --is-ancestor "$baseline" HEAD
           git restore --source="$baseline" --worktree -- kernel
           find kernel -type f \( -name '*.toml' -o -name 'Makefile' -o -name 'Cargo.lock' \) -not -path '*/target/*' -exec sed -i 's/git\.mirrors\.dragonos\.org\.cn/github\.com/g' {} +
