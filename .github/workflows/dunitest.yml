@@ -1,75 +1,132 @@
-name: PVM ICEBP control
-
+name: Linux KVM ICEBP control
 on:
   workflow_dispatch:
 
-env:
-  ARCH: x86_64
-  KERNEL_FEATURES: mm_selftest,sched_selftest,cred_selftest
-  HOME: /root
-  ROOTFS_MANIFEST: default
-  RUSTUP_DIST_SERVER: https://rsproxy.cn
-  RUSTUP_UPDATE_ROOT: https://rsproxy.cn/rustup
-  DRAGONOS_QEMU_ACCEL: kvm
-  DRAGONOS_QEMU_CPU_MODEL: host
-  DRAGONOS_QEMU_SMP: 2,cores=2,threads=1,sockets=1
-  DRAGONOS_QEMU_SNAPSHOT: "1"
-
 jobs:
-  icebp-control:
+  linux-guest:
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2]
     runs-on: ubuntu-latest
-    timeout-minutes: 55
-    container:
-      image: dragonos/dragonos-dev:v1.24
-      options: --privileged -v /dev:/dev
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Build the candidate and the shared test disk
-        shell: bash -ileo pipefail {0}
+      - name: Capture hosted CPU and check KVM
         run: |
-          git fetch --no-tags https://github.com/DragonOS-Community/DragonOS.git 4850cbfca65fee169ee55b2e0031bcce498a49c2
-          git switch --detach FETCH_HEAD
-          git rev-parse HEAD HEAD^1 HEAD^2
           uname -r
           lscpu | grep -E '^(Vendor ID|Model name|Hypervisor vendor|Virtualization type):'
+          test -c /dev/kvm
+          sudo test -r "/boot/vmlinuz-$(uname -r)"
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends qemu-system-x86 busybox-static cpio
           qemu-system-x86_64 --version
-          find . -type f \( -name '*.toml' -o -name 'Makefile' -o -name 'Cargo.lock' \) -exec sed -i 's/git\.mirrors\.dragonos\.org\.cn/github\.com/g' {} +
-          make clean
-          make -j"$(nproc)" all
-          SKIP_GRUB=1 make write_diskimage AUTO_TEST=dunit
-          mkdir -p ci-icebp
-          cp bin/kernel/kernel.elf ci-icebp/candidate.elf
-
-      - name: Build the control on the candidate base
-        shell: bash -ileo pipefail {0}
+      - name: Build the isolated guest probe
         run: |
-          baseline=$(git rev-parse HEAD^1)
-          git merge-base --is-ancestor "$baseline" HEAD
-          git restore --source="$baseline" --worktree -- kernel
-          find kernel -type f \( -name '*.toml' -o -name 'Makefile' -o -name 'Cargo.lock' \) -not -path '*/target/*' -exec sed -i 's/git\.mirrors\.dragonos\.org\.cn/github\.com/g' {} +
-          make -j"$(nproc)" kernel
-          cp bin/kernel/kernel.elf ci-icebp/baseline.elf
-          sha256sum ci-icebp/*.elf
+          mkdir -p root/bin root/dev
+          cp /usr/bin/busybox root/bin/busybox
+          cat > probe.c <<'C'
+          #define _GNU_SOURCE
+          #include <signal.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <sys/ptrace.h>
+          #include <sys/user.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
 
-      - name: Run the full dunitest suite against both ordinary kernels
-        shell: bash -ileo pipefail {0}
+          extern char icebp_sequence[];
+          __asm__(".pushsection .text\n"
+                  ".globl icebp_sequence\n"
+                  "icebp_sequence:\n"
+                  "nop\n"
+                  ".byte 0xf1\n"
+                  "movl $60,%eax\n"
+                  "xorl %edi,%edi\n"
+                  "syscall\n"
+                  "ud2\n"
+                  ".popsection\n");
+
+          static void require(int condition, const char *what)
+          {
+              if (!condition) {
+                  fprintf(stderr, "ICEBP_ERROR %s\n", what);
+                  exit(2);
+              }
+          }
+
+          static void expect_stop(pid_t pid, int signal)
+          {
+              int status;
+              require(waitpid(pid, &status, 0) == pid &&
+                      WIFSTOPPED(status) && WSTOPSIG(status) == signal, "expected stop");
+          }
+
+          int main(void)
+          {
+              unsigned long start = (unsigned long)icebp_sequence;
+              unsigned failures = 0;
+              for (unsigned sample = 0; sample < 32; sample++) {
+                  pid_t child = fork();
+                  require(child >= 0, "fork");
+                  if (child == 0) {
+                      if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) < 0)
+                          _exit(3);
+                      raise(SIGSTOP);
+                      _exit(4);
+                  }
+                  expect_stop(child, SIGSTOP);
+                  struct user_regs_struct regs;
+                  require(ptrace(PTRACE_GETREGS, child, NULL, &regs) == 0, "getregs");
+                  regs.rip = start;
+                  require(ptrace(PTRACE_SETREGS, child, NULL, &regs) == 0, "setregs");
+                  require(ptrace(PTRACE_SINGLESTEP, child, NULL, NULL) == 0, "singlestep");
+                  expect_stop(child, SIGTRAP);
+                  require(ptrace(PTRACE_GETREGS, child, NULL, &regs) == 0 &&
+                          regs.rip == start + 1, "first stop following nop");
+                  require(ptrace(PTRACE_CONT, child, NULL, NULL) == 0, "continue to ICEBP");
+                  expect_stop(child, SIGTRAP);
+                  require(ptrace(PTRACE_GETREGS, child, NULL, &regs) == 0, "ICEBP getregs");
+                  siginfo_t info;
+                  require(ptrace(PTRACE_GETSIGINFO, child, NULL, &info) == 0, "ICEBP siginfo");
+                  if (regs.rip != start + 2) {
+                      printf("ICEBP_MISMATCH sample=%u rip_offset=%ld si_code=%d\n",
+                             sample, (long)(regs.rip - start), info.si_code);
+                      failures++;
+                      require(kill(child, SIGKILL) == 0, "terminate tracee");
+                  } else {
+                      require(ptrace(PTRACE_CONT, child, NULL, NULL) == 0, "continue to exit");
+                  }
+                  int status;
+                  require(waitpid(child, &status, 0) == child &&
+                          (WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) == 0)),
+                          "tracee reap");
+              }
+              printf("ICEBP_RESULT samples=32 failed=%u\n", failures);
+              return 0;
+          }
+          C
+          cc -Wall -Wextra -Werror -static -O2 -no-pie probe.c -o root/bin/probe
+          cat > root/init <<'SH'
+          #!/bin/busybox sh
+          /bin/probe
+          /bin/busybox poweroff -f
+          SH
+          chmod +x root/init
+          sudo mknod root/dev/console c 5 1
+          sudo mknod root/dev/null c 1 3
+          (cd root && find . -print0 | cpio -0 -o -H newc --quiet | gzip -c) > initramfs.gz
+      - name: Run Linux inside QEMU KVM
         run: |
-          for mode in candidate baseline; do
-            cp "ci-icebp/$mode.elf" bin/kernel/kernel.elf
-            status=0
-            timeout -k 10s 600s make run-dunit || status=$?
-            cp serial_opt.txt "ci-icebp/$mode.serial"
-            echo "CONTROL_MODE=$mode EXIT=$status"
-            grep -aE 'SingleStepDoesNotLeakIntoIcebp|\[  FAILED  \]|Which is:|tests? passed' "ci-icebp/$mode.serial"
-            grep -aqE '\[(       OK |  FAILED  )\] PtraceX86Debug\.SingleStepDoesNotLeakIntoIcebp' "ci-icebp/$mode.serial"
-          done
-
+          set -o pipefail
+          sudo timeout -k 3s 90s qemu-system-x86_64 -display none -serial stdio -monitor none -no-reboot \
+            -machine q35,accel=kvm,hpet=off -cpu host,apic,x2apic,+fpu,check,+vmx \
+            -m 768M -smp 2,cores=2,threads=1,sockets=1 \
+            -kernel "/boot/vmlinuz-$(uname -r)" -initrd initramfs.gz \
+            -append 'console=ttyS0 rdinit=/init panic=-1' | tee linux-guest.serial
+          grep -a 'ICEBP_RESULT' linux-guest.serial
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pvm-icebp-control
-          path: ci-icebp/*.serial
-          if-no-files-found: warn
+          name: linux-guest-serial-${{ matrix.slot }}
+          path: linux-guest.serial
+          if-no-files-found: ignore
