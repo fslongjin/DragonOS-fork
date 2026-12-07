@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        slot: [1, 2]
+        slot: [1]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -124,9 +124,20 @@ jobs:
             -kernel "/boot/vmlinuz-$(uname -r)" -initrd initramfs.gz \
             -append 'console=ttyS0 rdinit=/init panic=-1' | tee linux-guest.serial
           grep -a 'ICEBP_RESULT' linux-guest.serial
+      - name: Run Linux inside QEMU TCG
+        run: |
+          set -o pipefail
+          sudo timeout -k 3s 90s qemu-system-x86_64 -display none -serial stdio -monitor none -no-reboot \
+            -machine q35,accel=tcg,hpet=off -cpu max \
+            -m 768M -smp 2,cores=2,threads=1,sockets=1 \
+            -kernel "/boot/vmlinuz-$(uname -r)" -initrd initramfs.gz \
+            -append 'console=ttyS0 rdinit=/init panic=-1' | tee linux-tcg.serial
+          grep -a 'ICEBP_RESULT' linux-tcg.serial
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: linux-guest-serial-${{ matrix.slot }}
-          path: linux-guest.serial
+          path: |
+            linux-guest.serial
+            linux-tcg.serial
           if-no-files-found: ignore
