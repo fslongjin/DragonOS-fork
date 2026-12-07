@@ -52,13 +52,13 @@ jobs:
           cp bin/kernel/kernel.elf ci-icebp/baseline.elf
           sha256sum ci-icebp/*.elf
 
-      - name: Compare both ordinary kernels on this runner
+      - name: Run the full dunitest suite against both ordinary kernels
         shell: bash -ileo pipefail {0}
         run: |
           for mode in candidate baseline; do
             cp "ci-icebp/$mode.elf" bin/kernel/kernel.elf
             status=0
-            timeout -k 10s 240s make run-dunit DUNITEST_PATTERN=ptrace_x86_debug || status=$?
+            timeout -k 10s 600s make run-dunit || status=$?
             cp serial_opt.txt "ci-icebp/$mode.serial"
             echo "CONTROL_MODE=$mode EXIT=$status"
             grep -aE 'SingleStepDoesNotLeakIntoIcebp|\[  FAILED  \]|Which is:|tests? passed' "ci-icebp/$mode.serial"
