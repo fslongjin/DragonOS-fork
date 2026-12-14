@@ -312,7 +312,7 @@ impl FairSchedEntity {
     }
 
     /// 更新task和其cfsrq的负载均值
-    pub fn propagate_entity_load_avg(&mut self) -> bool {
+    fn propagate_entity_load_avg(&mut self, cfs_rq: &mut CfsRunQueue) -> bool {
         if self.is_task() {
             return false;
         }
@@ -326,14 +326,11 @@ impl FairSchedEntity {
 
         gcfs_rq.propagate = 0;
 
-        let binding = self.cfs_rq();
-        let cfs_rq = binding.force_mut();
-
         cfs_rq.add_task_group_propagate(gcfs_rq.prop_runnable_sum);
 
-        cfs_rq.update_task_group_util(self.self_arc(), gcfs_rq);
-        cfs_rq.update_task_group_runnable(self.self_arc(), gcfs_rq);
-        cfs_rq.update_task_group_load(self.self_arc(), gcfs_rq);
+        cfs_rq.update_task_group_util(self, gcfs_rq);
+        cfs_rq.update_task_group_runnable(self, gcfs_rq);
+        cfs_rq.update_task_group_load(self, gcfs_rq);
 
         return true;
     }
@@ -604,7 +601,7 @@ impl CfsRunQueue {
         });
     }
 
-    pub(crate) fn retire_group(&mut self, entity: &Arc<FairSchedEntity>) {
+    pub(super) fn retire_group(self: &Arc<Self>, entity: &Arc<FairSchedEntity>) {
         // Membership can disappear before the exiting task's terminal dequeue.
         // Its stable css reference keeps this queue alive until task_dead_fair.
         if self.h_nr_running != 0 || entity.on_rq() {
@@ -622,20 +619,23 @@ impl CfsRunQueue {
                 next = se.parent();
             }
         }
-        if let Some(group) = self.task_group.upgrade() {
+        // Updating the parent can propagate back into this child. Borrow
+        // it exclusively only after the entire ancestor walk has finished.
+        let leaf = self.force_mut();
+        if let Some(group) = leaf.task_group.upgrade() {
             group
                 .load_avg
-                .fetch_sub(self.tg_load_avg_contrib, Ordering::Relaxed);
+                .fetch_sub(leaf.tg_load_avg_contrib, Ordering::Relaxed);
         }
-        self.tg_load_avg_contrib = 0;
-        let binding = self.rq();
-        if self.on_pelt_list {
+        leaf.tg_load_avg_contrib = 0;
+        let binding = leaf.rq();
+        if leaf.on_pelt_list {
             let node = binding
                 .force_mut_locked()
                 .cfs_pelt_queues
-                .remove(self)
+                .remove(leaf)
                 .expect("listed CFS queue missing PELT node");
-            self.return_pelt_node(node);
+            leaf.return_pelt_node(node);
         }
     }
 
@@ -1264,14 +1264,16 @@ impl CfsRunQueue {
 
     /// 更新负载均值
     fn update_load_avg(&mut self, se: &Arc<FairSchedEntity>, flags: UpdateAvgFlags) {
-        let now = self.cfs_rq_clock_pelt();
+        self.update_load_avg_at(se, flags, self.cfs_rq_clock_pelt());
+    }
 
+    fn update_load_avg_at(&mut self, se: &Arc<FairSchedEntity>, flags: UpdateAvgFlags, now: u64) {
         if se.avg.last_update_time > 0 && !flags.contains(UpdateAvgFlags::SKIP_AGE_LOAD) {
             se.force_mut().update_load_avg(self, now);
         }
 
         let mut _decayed = self.update_self_load_avg(now);
-        _decayed |= se.force_mut().propagate_entity_load_avg() as u32;
+        _decayed |= se.force_mut().propagate_entity_load_avg(self) as u32;
 
         if se.avg.last_update_time == 0 && flags.contains(UpdateAvgFlags::DO_ATTACH) {
             self.attach_entity_load_avg(se);
@@ -1643,7 +1645,7 @@ impl CfsRunQueue {
             .max((self.avg.load_avg * PELT_MIN_DIVIDER) as u64)
     }
 
-    pub fn update_task_group_util(&mut self, se: Arc<FairSchedEntity>, gcfs_rq: &CfsRunQueue) {
+    fn update_task_group_util(&mut self, se: &mut FairSchedEntity, gcfs_rq: &CfsRunQueue) {
         let mut delta_sum = gcfs_rq.avg.util_avg as isize - se.avg.util_avg as isize;
         let delta_avg = delta_sum;
 
@@ -1653,7 +1655,6 @@ impl CfsRunQueue {
 
         let divider = self.avg.get_pelt_divider();
 
-        let se = se.force_mut();
         se.avg.util_avg = gcfs_rq.avg.util_avg;
         let new_sum = se.avg.util_avg * divider;
         delta_sum = new_sum as isize - se.avg.util_sum as isize;
@@ -1669,7 +1670,7 @@ impl CfsRunQueue {
             .max((self.avg.util_avg * PELT_MIN_DIVIDER) as u64);
     }
 
-    pub fn update_task_group_runnable(&mut self, se: Arc<FairSchedEntity>, gcfs_rq: &CfsRunQueue) {
+    fn update_task_group_runnable(&mut self, se: &mut FairSchedEntity, gcfs_rq: &CfsRunQueue) {
         let mut delta_sum = gcfs_rq.avg.runnable_avg as isize - se.avg.runnable_avg as isize;
         let delta_avg = delta_sum;
 
@@ -1679,7 +1680,6 @@ impl CfsRunQueue {
 
         let divider = self.avg.get_pelt_divider();
 
-        let se = se.force_mut();
         se.avg.runnable_avg = gcfs_rq.avg.runnable_avg;
         let new_sum = se.avg.runnable_avg as u64 * divider as u64;
         delta_sum = new_sum as isize - se.avg.runnable_sum as isize;
@@ -1695,7 +1695,7 @@ impl CfsRunQueue {
             .max((self.avg.runnable_avg * PELT_MIN_DIVIDER) as u64);
     }
 
-    pub fn update_task_group_load(&mut self, se: Arc<FairSchedEntity>, gcfs_rq: &mut CfsRunQueue) {
+    fn update_task_group_load(&mut self, se: &mut FairSchedEntity, gcfs_rq: &mut CfsRunQueue) {
         let mut runnable_sum = gcfs_rq.prop_runnable_sum;
 
         let mut load_sum = 0;
@@ -1733,7 +1733,6 @@ impl CfsRunQueue {
         let delta_sum = load_sum as isize
             - LoadWeight::scale_load_down(se.load.weight) as isize * se.avg.load_sum as isize;
 
-        let se = se.force_mut();
         se.avg.load_sum = runnable_sum as u64;
         se.avg.load_avg = load_avg as usize;
 
@@ -1854,6 +1853,10 @@ impl CompletelyFairScheduler {
     /// Ordinary tick service, including idle CPUs. Only the owner rq is
     /// touched: blocked history must keep decaying after tasks leave a CPU.
     pub(super) fn update_blocked_averages(rq: &mut CpuRunQueue) -> Option<Box<PeltNode>> {
+        // The sweep borrows the PELT list exclusively. Snapshot its owner's
+        // stable clock here so the visitor never needs to reborrow the rq.
+        assert!(rq.lock.is_locked());
+        let rq_now = rq.rq_clock_pelt();
         let cpu = rq.cpu();
         let mut previous: Option<Arc<CfsRunQueue>> = None;
         // These calls use UPDATE_TG only, never DO_ATTACH/DO_DETACH; the load
@@ -1864,17 +1867,18 @@ impl CompletelyFairScheduler {
             };
             let leaf = binding.force_mut();
             if leaf.throttled_count == 0 {
-                leaf.update_self_load_avg(leaf.cfs_rq_clock_pelt());
+                leaf.update_self_load_avg(leaf.pelt_clock_with(|| rq_now));
                 leaf.update_task_group_load_avg();
                 if leaf.nr_running == 0 {
                     leaf.update_idle_clock_pelt();
                 }
                 if let Some(group) = leaf.task_group_optional() {
                     let entity = group.entity(cpu);
-                    entity
-                        .cfs_rq()
+                    let parent = entity.cfs_rq();
+                    let now = parent.pelt_clock_with(|| rq_now);
+                    parent
                         .force_mut()
-                        .update_load_avg(&entity, UpdateAvgFlags::UPDATE_TG);
+                        .update_load_avg_at(&entity, UpdateAvgFlags::UPDATE_TG, now);
                 }
             }
             // In branch postorder, a still-listed direct child immediately
@@ -1884,7 +1888,9 @@ impl CompletelyFairScheduler {
                     .task_group_optional()
                     .is_some_and(|group| Arc::ptr_eq(&group.entity(cpu).cfs_rq(), &binding))
             });
-            if leaf.throttled_count == 0 && leaf.pelt_is_decayed() && !child_is_listed {
+            // Propagation through the parent may have mutated the child.
+            // Inspect it again without retaining the earlier mutable borrow.
+            if binding.throttled_count == 0 && binding.pelt_is_decayed() && !child_is_listed {
                 return PeltDisposition::Recycle(binding);
             }
             previous = Some(binding);
@@ -1986,10 +1992,7 @@ impl CompletelyFairScheduler {
         let mut cursor = pcb.sched_info().cpu_group();
         while let Some(group) = cursor {
             if group.retired.load(Ordering::Acquire) {
-                group
-                    .cfs_rq(rq.cpu())
-                    .force_mut()
-                    .retire_group(&group.entity(rq.cpu()));
+                group.cfs_rq(rq.cpu()).retire_group(&group.entity(rq.cpu()));
             }
             cursor = group.parent();
         }
