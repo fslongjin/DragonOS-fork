@@ -250,13 +250,7 @@ impl DevFS {
 
     /// @brief 注册系统内部自带的设备
     fn register_bultinin_device(&self) {
-        use crate::driver::{
-            base::device::{
-                device_number::{DeviceNumber, Major},
-                IdTable,
-            },
-            tty::tty_device::{PtyType, TtyDevice, TtyType},
-        };
+        use crate::driver::base::device::device_number::{DeviceNumber, Major};
         use crate::filesystem::fuse::dev::LockedFuseDevInode;
         use full_dev::LockedFullInode;
         use null_dev::LockedNullInode;
@@ -281,22 +275,6 @@ impl DevFS {
         .expect("DevFS: Failed to register /dev/urandom");
         self.register_builtin_root_device("fuse", LockedFuseDevInode::new())
             .expect("DevFS: Failed to register /dev/fuse");
-
-        let ptmx_devnum = DeviceNumber::new(Major::TTYAUX_MAJOR, 2);
-        let ptmx = TtyDevice::new(
-            "ptmx".to_string(),
-            IdTable::new("ptmx".to_string(), Some(ptmx_devnum)),
-            TtyType::Pty(PtyType::Ptm),
-        );
-        let mut metadata = ptmx
-            .metadata()
-            .expect("DevFS: Failed to read /dev/ptmx metadata");
-        metadata.mode = InodeMode::from_bits_truncate(0o666) | InodeMode::S_IFCHR;
-        metadata.raw_dev = ptmx_devnum;
-        ptmx.set_metadata(&metadata)
-            .expect("DevFS: Failed to set /dev/ptmx metadata");
-        self.register_builtin_root_device("ptmx", ptmx)
-            .expect("DevFS: Failed to register /dev/ptmx");
     }
 
     fn register_builtin_root_device<T: DeviceINode + 'static>(
