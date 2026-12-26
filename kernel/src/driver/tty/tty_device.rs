@@ -961,7 +961,17 @@ pub fn tty_init() -> Result<(), SystemError> {
         TtyType::Tty,
     );
 
-    let devs = [tty_device, console];
+    let ptmx = TtyDevice::new(
+        "ptmx".to_string(),
+        IdTable::new(
+            "ptmx".to_string(),
+            Some(DeviceNumber::new(Major::TTYAUX_MAJOR, 2)),
+        ),
+        TtyType::Pty(PtyType::Ptm),
+    );
+    ptmx.inner_write().metadata.mode = InodeMode::S_IFCHR | InodeMode::from_bits_truncate(0o666);
+
+    let devs = [tty_device, console, ptmx];
 
     for dev in devs {
         // 将设备注册到devfs，TODO：这里console设备应该与tty在一个设备group里面

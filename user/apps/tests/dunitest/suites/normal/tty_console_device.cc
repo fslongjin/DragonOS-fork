@@ -71,6 +71,25 @@ TEST(TtyConsoleDevice, Tty0AndVc0AreUsableWithoutFramebuffer) {
     EXPECT_GT(winsize.ws_col, 0u);
 }
 
+TEST(TtyConsoleDevice, PtmxIsRegisteredInSysfs) {
+    struct stat device = {};
+    ASSERT_EQ(0, stat("/sys/devices/virtual/tty/ptmx", &device)) << strerror(errno);
+    for (const char* path : {"/sys/class/tty/ptmx", "/sys/dev/char/5:2"}) {
+        struct stat alias = {};
+        ASSERT_EQ(0, lstat(path, &alias)) << path;
+        EXPECT_TRUE(S_ISLNK(alias.st_mode)) << path;
+        ASSERT_EQ(0, stat(path, &alias)) << path;
+        EXPECT_EQ(device.st_dev, alias.st_dev) << path;
+        EXPECT_EQ(device.st_ino, alias.st_ino) << path;
+    }
+
+    UniqueFd dev(open("/sys/class/tty/ptmx/dev", O_RDONLY));
+    ASSERT_GE(dev.get(), 0) << strerror(errno);
+    char value[16] = {};
+    ASSERT_EQ(4, read(dev.get(), value, sizeof(value)));
+    EXPECT_STREQ("5:2\n", value);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
