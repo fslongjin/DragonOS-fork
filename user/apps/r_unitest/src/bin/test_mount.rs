@@ -1,36 +1,28 @@
-use core::ffi::{c_char, c_void};
-use errno::errno;
-use libc::{mount, MS_BIND};
-use std::fs;
-use std::path::Path;
-use std::time;
+use std::ffi::{CStr, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::time::Instant;
+use std::{fs, io, ptr};
 
-fn main() {
-    let path = Path::new("mnt/tmp");
-    let dir = fs::create_dir_all(path);
-    if dir.is_err() {
-        panic!("mkdir /mnt/tmp fail.");
+fn with_ramfs(target: &CStr, test: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fs::create_dir_all(OsStr::from_bytes(target.to_bytes()))?;
+    let ramfs = c"ramfs".as_ptr();
+    if unsafe { libc::mount(ramfs, target.as_ptr(), ramfs, 0, ptr::null()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    let clock = time::Instant::now();
-    let source = b"\0".as_ptr() as *const c_char;
-    let target = b"/mnt/tmp\0".as_ptr() as *const c_char;
-    let fstype = b"ramfs\0".as_ptr() as *const c_char;
-    let flags = MS_BIND;
-    let data = std::ptr::null() as *const c_void;
-    let _result = unsafe { mount(source, target, fstype, flags, data) };
-    let path = Path::new("mnt/tmp/tmp");
-    let dir = fs::create_dir_all(path);
-    if dir.is_err() {
-        panic!("mkdir /mnt/tmp/tmp fail.");
+    let result = test();
+    if unsafe { libc::umount(target.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    let target = b"/mnt/tmp/tmp\0".as_ptr() as *const c_char;
-    let result = unsafe { mount(source, target, fstype, flags, data) };
-    if result == 0 {
-        println!("Mount successful");
-    } else {
-        let err = errno();
-        println!("Mount failed with error code: {}", err.0);
-    }
-    let dur = clock.elapsed();
-    println!("mount costing time: {} ns", dur.as_nanos());
+    result
+}
+
+fn main() -> io::Result<()> {
+    let clock = Instant::now();
+    with_ramfs(c"/mnt/tmp", || with_ramfs(c"/mnt/tmp/tmp", || Ok(())))?;
+    println!("Mount successful");
+    println!(
+        "Nested mount and unmount took {} ns",
+        clock.elapsed().as_nanos()
+    );
+    Ok(())
 }

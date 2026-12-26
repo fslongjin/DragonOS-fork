@@ -614,7 +614,9 @@ fn do_bind_mount(
     target_inode: Arc<dyn IndexNode>,
     flags: MountFlags,
 ) -> Result<(), SystemError> {
-    let source_path = source.ok_or(SystemError::EINVAL)?;
+    let source_path = source
+        .filter(|path| !path.is_empty())
+        .ok_or(SystemError::EINVAL)?;
 
     // log::debug!(
     //     "do_bind_mount: source={}, recursive={}",
