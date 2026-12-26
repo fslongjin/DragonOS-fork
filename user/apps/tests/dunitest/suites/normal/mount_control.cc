@@ -153,6 +153,12 @@ protected:
     std::vector<std::string> mounts_;
 };
 
+TEST_F(MountControlTest, BindRejectsEmptySource) {
+    ASSERT_EQ(-1, mount("", alias_.c_str(), "ramfs", MS_BIND, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+    bind_alias();
+}
+
 TEST_F(MountControlTest, UmountDoesNotTrimMissingTargets) {
     const std::string target = src_ + "/m";
     const std::string marker = target + "/marker";
